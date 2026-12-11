@@ -10,8 +10,7 @@
     "unlimitedStorage",
     "clipboardWrite",
     "offscreen",
-    "tabCapture",
-    "desktopCapture"
+    "tabCapture"
   ],
   "action": {
     "default_popup": "popup.html",

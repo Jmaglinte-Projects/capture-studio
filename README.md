@@ -42,7 +42,7 @@ Chrome 116 or newer is required.
 
 **Screenshot** offers Visible part, Full page, and Selected area. Each mode opens one editor tab.
 
-**Record** offers Desktop, Camera only, Browser tab, and Custom area, plus microphone, source audio, camera overlay, quality, frame rate, format, bitrate, and countdown. **Start recording** begins the capture. Close the popup if you want; reopen it to pause, resume, or stop. Desktop capture opens a small source-picker window. Leave that window open until the recording is saved.
+**Record** offers Desktop, Camera only, Browser tab, and Custom area, plus microphone, source audio, camera overlay, quality, frame rate, format, bitrate, and countdown. **Start recording** begins the capture. For desktop capture, choose a source in Chrome’s sharing dialog. The recording continues in the background. Reopen the popup to pause, resume, or stop.
 
 After you change extension files, click Reload on the extensions page. Downloads use the browser's configured download folder.
 

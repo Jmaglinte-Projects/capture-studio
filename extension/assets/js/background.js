@@ -31,11 +31,11 @@ async function captureFullPage(tabId,windowId){
     return{mode:'fullpage',width:original.width,height:original.height,totalWidth:width,totalHeight:height,slices,truncated:width<original.totalWidth||height<original.totalHeight};
   }finally{if(original&&prepared)await chrome.scripting.executeScript({target:{tabId},func:(x,y)=>{scrollTo(x,y);document.getElementById('capture-studio-scroll')?.remove();document.querySelectorAll('[data-capture-studio-fixed]').forEach(element=>element.removeAttribute('data-capture-studio-fixed'))},args:[original.x,original.y]}).catch(()=>{})}
 }
-let recorderCreating=null,pickerId=null,permissionWindowId=null,sourceWindowId=null;
+let recorderCreating=null,permissionWindowId=null;
 const recordingPhases=['preparing','permission','selecting','countdown','recording','paused','saving'];
 async function recorderContext(){return(await chrome.runtime.getContexts({contextTypes:['OFFSCREEN_DOCUMENT'],documentUrls:[chrome.runtime.getURL('offscreen.html')]}))[0]}
-async function ensureRecorder(){if(await recorderContext())return;if(!recorderCreating)recorderCreating=chrome.offscreen.createDocument({url:'offscreen.html',reasons:['USER_MEDIA','BLOBS'],justification:'Keep the user-requested screen/camera recording running when the extension popup closes.'}).finally(()=>recorderCreating=null);await recorderCreating}
-async function engine(command,data={}){const {desktopEngine}=await chrome.storage.session.get('desktopEngine');if(desktopEngine)return chrome.runtime.sendMessage({target:'desktop-recorder',command,...data}).catch(()=>({phase:'idle'}));if(!await recorderContext())return{phase:'idle'};return chrome.runtime.sendMessage({target:'recorder',command,...data})}
+async function ensureRecorder(){if(await recorderContext())return;if(!recorderCreating)recorderCreating=chrome.offscreen.createDocument({url:'offscreen.html',reasons:['DISPLAY_MEDIA','USER_MEDIA','BLOBS'],justification:'Keep the user-requested screen/camera recording running when the extension popup closes.'}).finally(()=>recorderCreating=null);await recorderCreating}
+async function engine(command,data={}){if(!await recorderContext())return{phase:'idle'};return chrome.runtime.sendMessage({target:'recorder',command,...data})}
 async function updateRecordState(state){await chrome.storage.session.set({recorderState:state});const text=state.phase==='recording'?'REC':state.phase==='paused'?'Ⅱ':state.phase==='error'?'!':state.phase==='countdown'?String(state.meta?.countdown||'…'):'';await chrome.action.setBadgeText({text});if(text)await chrome.action.setBadgeBackgroundColor({color:state.phase==='paused'?'#d89428':state.phase==='error'?'#cd485c':'#e85064'})}
 let previewQueue=Promise.resolve();
 function openRecordingPreview(captureId){
@@ -45,13 +45,20 @@ function openRecordingPreview(captureId){
 }
 async function recordStatus(){const stored=await chrome.storage.session.get(['recorderState','recordIntent']);const live=await engine('status');if(stored.recordIntent&&['idle','preparing'].includes(live.phase))return stored.recorderState?.phase&&stored.recorderState.phase!=='idle'?stored.recorderState:{phase:'preparing'};if(stored.recorderState&&['complete','error'].includes(stored.recorderState.phase)&&!recordingPhases.includes(live.phase))return stored.recorderState;return live.phase&&live.phase!=='idle'?live:stored.recorderState||live||{phase:'idle'}}
 function cleanSettings(raw={}){const pick=(key,values,fallback)=>values.includes(String(raw[key]))?String(raw[key]):fallback;return{mode:pick('mode',['desktop','camera','tab','region'],'desktop'),quality:pick('quality',['720','1080','1440','2160'],'1080'),fps:pick('fps',['24','30','60'],'30'),format:pick('format',['webm','mp4'],'webm'),bitrate:pick('bitrate',['2','5','8','16','32'],'8'),countdown:pick('countdown',['0','3','5'],'3'),mic:!!raw.mic,overlay:!!raw.overlay,systemAudio:!!raw.systemAudio}}
-async function failRecording(error){await chrome.storage.session.remove('recordIntent');await engine('abort').catch(()=>{});if(sourceWindowId!==null){const id=sourceWindowId;sourceWindowId=null;await chrome.storage.session.remove('desktopEngine');await chrome.windows.remove(id).catch(()=>{})}await updateRecordState({phase:error.name==='AbortError'?'idle':'error',elapsed:0,error:error.name==='AbortError'?'':error.message})}
+async function isCurrentRecordIntent(intent){return (await chrome.storage.session.get('recordIntent')).recordIntent?.id===intent.id}
+async function failRecording(error){await chrome.storage.session.remove('recordIntent');await engine('abort').catch(()=>{});await updateRecordState({phase:error.name==='AbortError'?'idle':'error',elapsed:0,error:error.name==='AbortError'?'':error.message})}
 async function continueRecording(intent){
   try{
-    if(intent.settings.mode==='desktop'){await chrome.storage.session.set({desktopEngine:true});await updateRecordState({phase:'selecting',elapsed:0});const window=await chrome.windows.create({url:chrome.runtime.getURL('source.html'),type:'popup',width:440,height:300});sourceWindowId=window.id;return}
-    await chrome.storage.session.remove('desktopEngine');await ensureRecorder();const preparation=await engine('prepare',{settings:intent.settings});
+    await ensureRecorder();
+    if(!await isCurrentRecordIntent(intent))return;
+    const preparation=await engine('prepare',{settings:intent.settings});
+    if(!await isCurrentRecordIntent(intent))return;
     if(!preparation.ok){if(preparation.permissionNeeded){await updateRecordState({phase:'permission',elapsed:0});const url=chrome.runtime.getURL(`permission.html?camera=${preparation.camera?1:0}&mic=${preparation.mic?1:0}`);const window=await chrome.windows.create({url,type:'popup',width:470,height:330});permissionWindowId=window.id;return}throw new Error(preparation.error||'Could not access recording devices.')}
-    if(!(await chrome.storage.session.get('recordIntent')).recordIntent){await engine('abort');return}
+    if(intent.settings.mode==='desktop'){
+      const response=await engine('start-display',{intentId:intent.id});
+      if(!response.ok)throw new Error(response.error||'Could not open the sharing dialog.');
+      return;
+    }
     let source={kind:'camera',audio:false};
     if(intent.settings.mode==='tab'||intent.settings.mode==='region'){
       let region=null;
@@ -59,34 +66,53 @@ async function continueRecording(intent){
       const viewport=await metrics(intent.tabId).catch(()=>null);
       source={kind:'tab',width:viewport?.width,height:viewport?.height,dpr:viewport?.dpr||1,streamId:await chrome.tabCapture.getMediaStreamId({targetTabId:intent.tabId}),audio:intent.settings.systemAudio,region};
     }
-    if(!(await chrome.storage.session.get('recordIntent')).recordIntent){await engine('abort');return}
-    const response=await engine('start',{source});await chrome.storage.session.remove('recordIntent');if(!response.ok)throw new Error(response.error||'Could not start the recording.');
-  }catch(error){await failRecording(error)}
+    if(!await isCurrentRecordIntent(intent))return;
+    const response=await engine('start',{source});
+    if(!await isCurrentRecordIntent(intent))return;
+    if(!response.ok)throw new Error(response.error||'Could not start the recording.');
+    await chrome.storage.session.remove('recordIntent');
+  }catch(error){if(await isCurrentRecordIntent(intent))await failRecording(error)}
+}
+async function onRecordState({state,displayIntentId}){
+  if(displayIntentId){
+    const {recordIntent}=await chrome.storage.session.get('recordIntent');
+    if(recordIntent?.id!==displayIntentId)return;
+    await updateRecordState(state);
+    if(['idle','complete','error'].includes(state.phase))await chrome.storage.session.remove('recordIntent');
+  }else await updateRecordState(state);
+  if(state.phase==='complete')await openRecordingPreview(state.captureId);
 }
 async function handleRecordMessage(message){
   if(message.action==='record-status')return recordStatus();
   if(message.action==='record-start'){
     if((await chrome.storage.session.get('recordIntent')).recordIntent||recordingPhases.includes((await recordStatus()).phase))throw new Error('A recording is already active.');
-    const intent={settings:cleanSettings(message.settings),tabId:message.tabId,windowId:message.windowId};
+    const intent={id:crypto.randomUUID(),settings:cleanSettings(message.settings),tabId:message.tabId,windowId:message.windowId};
     await chrome.storage.session.set({recordIntent:intent});await updateRecordState({phase:'preparing',elapsed:0});continueRecording(intent);return{started:true};
   }
-  if(message.action==='record-error'){await failRecording(new Error(message.error||'Recording failed.'));return{ok:true}}
   if(message.action==='record-permission'){
     permissionWindowId=null;
     if(!message.approved)return handleRecordMessage({action:'record-cancel'});
     const {recordIntent}=await chrome.storage.session.get('recordIntent');if(!recordIntent)throw new Error('Recording was cancelled.');continueRecording(recordIntent);return{started:true};
   }
   if(message.action==='record-cancel'){
-    await chrome.storage.session.remove('recordIntent');if(sourceWindowId!==null){const id=sourceWindowId;await engine('abort');sourceWindowId=null;await chrome.storage.session.remove('desktopEngine');await chrome.windows.remove(id).catch(()=>{})}if(pickerId!==null){chrome.desktopCapture.cancelChooseDesktopMedia(pickerId);pickerId=null}await engine('abort');await updateRecordState({phase:'idle',elapsed:0});return{phase:'idle'};
+    const {recordIntent}=await chrome.storage.session.get('recordIntent');
+    const live=await engine('status');
+    if(['recording','paused','saving'].includes(live.phase))return live;
+    await chrome.storage.session.remove('recordIntent');
+    // Destroy the requesting document to dismiss a pending native picker.
+    if(recordIntent?.settings.mode==='desktop'&&live.phase==='selecting')await chrome.offscreen.closeDocument();
+    else await engine('abort');
+    await updateRecordState({phase:'idle',elapsed:0});
+    return{phase:'idle'};
   }
   if(message.action==='record-pause')return engine('pause');
   if(message.action==='record-resume')return engine('resume');
   if(message.action==='record-stop')return engine('stop');
 }
 chrome.runtime.onMessage.addListener((message,sender,reply)=>{
-  if(message.target==='recorder'||message.target==='desktop-recorder')return;
-  if(message.action==='record-state'){updateRecordState(message.state).then(async()=>{if(['complete','error'].includes(message.state.phase)&&sourceWindowId!==null){await chrome.storage.session.remove('recordIntent');const id=sourceWindowId;sourceWindowId=null;await chrome.storage.session.remove('desktopEngine');await chrome.windows.remove(id).catch(()=>{})}if(message.state.phase==='complete')await openRecordingPreview(message.state.captureId);reply({ok:true})}).catch(error=>reply({error:error.message}));return true}
-  if(!['record-start','record-status','record-pause','record-resume','record-stop','record-cancel','record-permission','record-error'].includes(message.action))return;
+  if(message.target==='recorder')return;
+  if(message.action==='record-state'){onRecordState(message).then(()=>reply({ok:true})).catch(error=>reply({error:error.message}));return true}
+  if(!['record-start','record-status','record-pause','record-resume','record-stop','record-cancel','record-permission'].includes(message.action))return;
   handleRecordMessage(message).then(reply).catch(error=>reply({error:error.message}));return true;
 });
-chrome.windows.onRemoved.addListener(id=>{if(id===permissionWindowId||id===sourceWindowId){permissionWindowId=sourceWindowId=null;chrome.storage.session.remove('desktopEngine');handleRecordMessage({action:'record-cancel'}).catch(()=>{})}});
+chrome.windows.onRemoved.addListener(id=>{if(id===permissionWindowId){permissionWindowId=null;handleRecordMessage({action:'record-cancel'}).catch(()=>{})}});

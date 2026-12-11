@@ -1,17 +1,54 @@
 import {captureOperation,notifyCaptures} from './capture-store.js';
 let phase='idle',recorder=null,resources=[],hardware=null,audio=null,renderTimer=null,tickTimer=null,started=0,pausedAt=0,pausedTotal=0,options={},metadata={},lastCaptureId=null,error='',warning='',generation=0;
+let displayIntentId=null;
 const activePhases=['preparing','countdown','recording','paused','saving'];
 function elapsed(){return started?Math.max(0,(pausedAt||Date.now())-started-pausedTotal):0}
 function state(){return{phase,elapsed:elapsed(),meta:metadata,captureId:lastCaptureId,error,warning}}
-function emit(){chrome.runtime.sendMessage({action:'record-state',state:state()}).catch(()=>{})}
+function emit(){chrome.runtime.sendMessage({action:'record-state',state:state(),displayIntentId}).catch(()=>{})}
 function hold(stream){resources.push(stream);return stream}
 async function cleanup(){clearInterval(renderTimer);clearInterval(tickTimer);resources.forEach(stream=>stream.getTracks().forEach(track=>track.stop()));resources=[];hardware=null;if(audio){await audio.close().catch(()=>{});audio=null}}
 async function videoFor(stream){const video=document.createElement('video');video.muted=true;video.playsInline=true;video.srcObject=stream;await video.play();if(!video.videoWidth)await new Promise((resolve,reject)=>{video.onloadedmetadata=resolve;setTimeout(()=>reject(new Error('The source did not supply video.')),10000)});return video}
-async function prepare(settings){if(['recording','paused','countdown','saving'].includes(phase))throw new Error('A recording is already running.');await cleanup();generation++;options=settings;phase='preparing';started=0;pausedAt=pausedTotal=0;metadata={};error='';warning='';emit();const needsVideo=settings.mode==='camera'||settings.overlay;try{if(needsVideo||settings.mic)hardware=hold(await navigator.mediaDevices.getUserMedia({video:needsVideo?{height:{ideal:+settings.quality},frameRate:{ideal:+settings.fps}}:false,audio:!!settings.mic}));return{ok:true}}catch(e){await cleanup();phase='idle';emit();return{ok:false,permissionNeeded:e.name==='NotAllowedError',camera:!!needsVideo,mic:!!settings.mic,error:e.message}}}
+async function prepare(settings){
+  if(['selecting','recording','paused','countdown','saving'].includes(phase))throw new Error('A recording is already running.');
+  const token=++generation;
+  await cleanup();
+  if(token!==generation)return{ok:false};
+  displayIntentId=null;options=settings;phase='preparing';started=0;pausedAt=pausedTotal=0;metadata={};error='';warning='';emit();
+  const needsVideo=settings.mode==='camera'||settings.overlay;
+  try{
+    if(needsVideo||settings.mic){
+      const stream=await navigator.mediaDevices.getUserMedia({video:needsVideo?{height:{ideal:+settings.quality},frameRate:{ideal:+settings.fps}}:false,audio:!!settings.mic});
+      if(token!==generation){stream.getTracks().forEach(track=>track.stop());return{ok:false}}
+      hardware=hold(stream);
+    }
+    return{ok:true};
+  }catch(e){
+    if(token!==generation)return{ok:false};
+    await cleanup();phase='idle';emit();
+    return{ok:false,permissionNeeded:e.name==='NotAllowedError',camera:!!needsVideo,mic:!!settings.mic,error:e.message};
+  }
+}
+async function chooseDisplay(token){
+  phase='selecting';
+  emit();
+  let stream;
+  try{
+    stream=await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{max:+options.fps}},audio:options.systemAudio});
+  }catch(error){
+    if(error.name==='NotAllowedError')throw new DOMException('Selection cancelled','AbortError');
+    throw error;
+  }
+  if(token!==generation){
+    stream.getTracks().forEach(track=>track.stop());
+    throw new DOMException('Recording cancelled','AbortError');
+  }
+  return hold(stream);
+}
 async function start(source){const token=generation;try{
   let stream;
   if(options.mode==='camera'){if(!hardware)throw new Error('Camera permission is required.');stream=hardware}
-  else{const mandatory={chromeMediaSource:source.kind==='tab'?'tab':'desktop',chromeMediaSourceId:source.streamId};const videoConstraints={...mandatory,maxFrameRate:+options.fps};if(source.kind==='tab'&&source.width&&source.height){videoConstraints.minWidth=videoConstraints.maxWidth=Math.round(source.width*source.dpr);videoConstraints.minHeight=videoConstraints.maxHeight=Math.round(source.height*source.dpr)}stream=hold(await navigator.mediaDevices.getUserMedia({video:{mandatory:videoConstraints},audio:source.audio?{mandatory}:false}))}
+  else if(source.kind==='display')stream=await chooseDisplay(token);
+  else{const mandatory={chromeMediaSource:'tab',chromeMediaSourceId:source.streamId};const videoConstraints={...mandatory,maxFrameRate:+options.fps};if(source.width&&source.height){videoConstraints.minWidth=videoConstraints.maxWidth=Math.round(source.width*source.dpr);videoConstraints.minHeight=videoConstraints.maxHeight=Math.round(source.height*source.dpr)}stream=hold(await navigator.mediaDevices.getUserMedia({video:{mandatory:videoConstraints},audio:source.audio?{mandatory}:false}))}
   const video=await videoFor(stream);const r=source.region;const region=r?{x:r.x*video.videoWidth/r.viewportWidth,y:r.y*video.videoHeight/r.viewportHeight,w:r.w*video.videoWidth/r.viewportWidth,h:r.h*video.videoHeight/r.viewportHeight}:{x:0,y:0,w:video.videoWidth,h:video.videoHeight};
   let camera=null;if(options.mode!=='camera'&&options.overlay&&hardware)camera=await videoFor(hardware);
   const canvas=document.createElement('canvas'),scale=Math.min(1,+options.quality/region.h);canvas.width=Math.max(2,Math.round(region.w*scale/2)*2);canvas.height=Math.max(2,Math.round(region.h*scale/2)*2);const ctx=canvas.getContext('2d',{alpha:false});
@@ -27,14 +64,22 @@ async function start(source){const token=generation;try{
   stream.getVideoTracks()[0].addEventListener('ended',()=>{if(['recording','paused'].includes(phase))stop();else if(phase==='countdown')abort()});
   phase='countdown';for(let count=+options.countdown;count>0;count--){metadata.countdown=count;emit();await new Promise(resolve=>setTimeout(resolve,1000));if(token!==generation)throw new DOMException('Recording cancelled','AbortError')}
   if(token!==generation||stream.getVideoTracks()[0].readyState==='ended')throw new DOMException('Recording cancelled','AbortError');delete metadata.countdown;started=Date.now();recorder.start(1000);phase='recording';tickTimer=setInterval(emit,1000);emit();return{ok:true};
-}catch(e){recorder=null;await cleanup();error=e.name==='AbortError'?'':e.message;phase=e.name==='AbortError'?'idle':'error';emit();return{ok:false,error:e.message}}}
+}catch(e){if(token===generation){recorder=null;await cleanup();error=e.name==='AbortError'?'':e.message;phase=e.name==='AbortError'?'idle':'error';emit()}return{ok:false,error:e.message}}}
 function pause(){if(recorder?.state==='recording'){recorder.pause();pausedAt=Date.now();phase='paused';emit()}return state()}
 function resume(){if(recorder?.state==='paused'){recorder.resume();pausedTotal+=Date.now()-pausedAt;pausedAt=0;phase='recording';emit()}return state()}
 function stop(){if(recorder&&recorder.state!=='inactive'){if(pausedAt){pausedTotal+=Date.now()-pausedAt;pausedAt=0}phase='saving';clearInterval(tickTimer);recorder.stop();emit()}return state()}
 async function abort(){if(['recording','paused'].includes(phase))return stop();generation++;recorder=null;await cleanup();started=0;phase='idle';emit();return state()}
-const engineTarget=location.pathname.endsWith('/source.html')?'desktop-recorder':'recorder';
-chrome.runtime.onMessage.addListener((message,sender,reply)=>{if(message.target!==engineTarget)return;const work=message.command==='prepare'?prepare(message.settings):message.command==='start'?start(message.source):message.command==='pause'?Promise.resolve(pause()):message.command==='resume'?Promise.resolve(resume()):message.command==='stop'?Promise.resolve(stop()):message.command==='abort'?abort():Promise.resolve(state());work.then(reply).catch(e=>reply({ok:false,error:e.message}));return true});
-
-export {prepare,start,state,abort};
-
-if(engineTarget==='desktop-recorder')window.addEventListener('beforeunload',event=>{if(['recording','paused','countdown','saving'].includes(phase)){event.preventDefault();event.returnValue='Recording is still running.'}});
+chrome.runtime.onMessage.addListener((message,sender,reply)=>{
+  if(message.target!=='recorder')return;
+  if(message.command==='start-display'){
+    if(phase!=='preparing'){reply({ok:false,error:'Recording is not ready to start.'});return}
+    displayIntentId=message.intentId;
+    // The picker can stay open even if the browser suspends the service worker.
+    start({kind:'display'});
+    reply({ok:true});
+    return;
+  }
+  const work=message.command==='prepare'?prepare(message.settings):message.command==='start'?start(message.source):message.command==='pause'?Promise.resolve(pause()):message.command==='resume'?Promise.resolve(resume()):message.command==='stop'?Promise.resolve(stop()):message.command==='abort'?abort():Promise.resolve(state());
+  work.then(reply).catch(e=>reply({ok:false,error:e.message}));
+  return true;
+});

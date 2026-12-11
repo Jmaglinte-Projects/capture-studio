@@ -34,7 +34,7 @@ Record:
 - Microphone, source audio, and camera overlay. Camera-only disables the overlay and source audio.
 - Quality, frame rate, format, and, under More settings, bitrate and countdown.
 
-Preferences persist in extension storage. **Start recording** starts the capture from the popup. Camera, current-tab, and selected-area recordings continue in an offscreen document, so the popup can close. Desktop capture uses a small source-picker window that minimizes while recording and closes after saving. Reopen the popup to pause, resume, or stop. A saved recording opens a local preview with rename and download. The recorder is omitted from its own screen-sharing suggestions.
+Preferences persist in extension storage. **Start recording** starts the capture from the popup. Desktop capture opens Chrome’s sharing dialog, and all recording modes continue in an offscreen document so the popup can close. Reopen the popup to pause, resume, or stop. A saved recording opens a local preview with rename and download.
 
 ## Storage
 

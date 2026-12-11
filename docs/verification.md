@@ -28,4 +28,4 @@ The capture service worker stores an ID-scoped screenshot payload and opens `edi
 
 That pass described a Record tab with desktop, camera, browser tab, and custom-area selection, microphone, source-audio, and camera-overlay switches, quality, frame rate, and output format, plus bitrate and countdown under More settings. Preferences persisted across reload. The checks also covered camera-overlay disabling, all four record modes, quality, audio, bitrate, and countdown handoff, one screenshot editor tab, and the synthetic MediaRecorder camera and audio path with pause, resume, and persistence.
 
-The popup copy in that pass said recording continued in a recorder tab. Current builds start recording from the popup and keep it in an offscreen document, with a source-picker window for desktop capture. See [features.md](features.md).
+The popup copy in that pass said recording continued in a recorder tab. Current builds start recording from the popup and keep it in an offscreen document. Desktop capture uses Chrome’s sharing dialog. See [features.md](features.md).
